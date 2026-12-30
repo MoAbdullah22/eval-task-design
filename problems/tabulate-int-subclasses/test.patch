@@ -1,0 +1,69 @@
+diff --git a/test/test_int_subclasses.py b/test/test_int_subclasses.py
+new file mode 100644
+index 0000000..72f8d73
+--- /dev/null
++++ b/test/test_int_subclasses.py
+@@ -0,0 +1,63 @@
++"""Integer subclasses in a numeric column.
++
++Tests named ``test_regression_`` pass before the change and must keep passing.
++"""
++
++from decimal import Decimal
++from enum import IntEnum
++
++from tabulate import tabulate
++
++
++class MyInt(int):
++    pass
++
++
++class Color(IntEnum):
++    RED = 1
++    GREEN = 2
++
++
++def test_int_enum_column_ignores_floatfmt():
++    table = tabulate([[Color.RED], [Color.GREEN], [3]], floatfmt=".2f", tablefmt="plain")
++    assert table == "1\n2\n3"
++
++
++def test_int_subclass_column_ignores_floatfmt():
++    table = tabulate([[MyInt(1)], [MyInt(2)]], floatfmt=".2f", tablefmt="plain")
++    assert table == "1\n2"
++
++
++def test_int_enum_and_plain_int_share_the_integer_type():
++    table = tabulate([[MyInt(1)], [Color.GREEN], [3]], floatfmt=".2f", tablefmt="plain")
++    assert table == "1\n2\n3"
++
++
++def test_int_enum_column_uses_intfmt():
++    table = tabulate([[Color.RED], [MyInt(1000)]], intfmt=",", tablefmt="plain")
++    assert [line.strip() for line in table.splitlines()] == ["1", "1,000"]
++
++
++def test_int_enum_value_renders_as_its_number():
++    assert tabulate([[Color.GREEN]], tablefmt="plain") == "2"
++
++
++def test_regression_bool_column_is_unaffected():
++    assert tabulate([[True], [False]], floatfmt=".2f", tablefmt="plain") == "True\nFalse"
++
++
++def test_regression_plain_int_column_is_unaffected():
++    assert tabulate([[1], [2]], floatfmt=".2f", tablefmt="plain") == "1\n2"
++
++
++def test_regression_mixed_int_and_float_column_still_uses_floatfmt():
++    assert tabulate([[MyInt(1)], [2.5]], floatfmt=".2f", tablefmt="plain") == "1.00\n2.50"
++
++
++def test_regression_numeric_strings_still_parse_as_integers():
++    assert tabulate([["1"], ["2"]], floatfmt=".2f", tablefmt="plain") == "1\n2"
++
++
++def test_regression_decimal_is_not_an_integer():
++    table = tabulate([[Decimal("1.5")], [Decimal("2")]], floatfmt=".2f", tablefmt="plain")
++    assert table == "1.50\n2.00"

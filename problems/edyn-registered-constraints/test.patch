@@ -1,0 +1,571 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..45d01c6b
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,238 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++usage() { echo "Usage: ./test.sh --output_path <path> {base|new}" >&2; exit 2; }
++
++OUTPUT_PATH=""
++MODE=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path)   [ $# -ge 2 ] && [ -z "$OUTPUT_PATH" ] || usage; OUTPUT_PATH="$2"; shift 2 ;;
++    --output_path=*) [ -z "$OUTPUT_PATH" ] || usage; OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    base|new)        [ -z "$MODE" ] || usage; MODE="$1"; shift ;;
++    *)               usage ;;
++  esac
++done
++[ -n "$MODE" ] || usage
++
++if [ -z "$OUTPUT_PATH" ]; then
++  OUTPUT_PATH="$(mktemp -d)/junit.xml"
++fi
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++OUTPUT_PATH="$(cd "$(dirname "$OUTPUT_PATH")" && pwd)/$(basename "$OUTPUT_PATH")"
++cd "$(dirname "$0")"
++
++ROOT="$(pwd)"
++BUILD_DIR="${EDYN_BUILD_DIR:-$ROOT/build}"
++WORK_DIR="$(mktemp -d)"
++RESULTS_DIR="$WORK_DIR/results"
++mkdir -p "$RESULTS_DIR/cases"
++JOBS=2
++NEW_PATTERN='^registered_constraints'
++BASE_FILTER='*-*.change_kind_kinematic_dynamic:*.change_kind_kinematic_dynamic_async'
++
++# Clang is preferred where available: GCC 12 rejects edyn's settings.hpp.
++COMPILER_FLAG=""
++if command -v clang++ > /dev/null 2>&1; then
++  COMPILER_FLAG="-DCMAKE_CXX_COMPILER=clang++"
++fi
++
++configure_build() {
++  cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release $COMPILER_FLAG \
++    -DEDYN_BUILD_TESTS=ON -DEDYN_BUILD_EXAMPLES=OFF -DEDYN_INSTALL=OFF "$@"
++}
++
++# A generated header owned by another user is replaced by a copy owned by
++# this one, so that configuring can rewrite it.
++GENERATED="$BUILD_DIR/include/edyn/build_settings.h"
++if [ -f "$GENERATED" ] && [ ! -O "$GENERATED" ]; then
++  cp -p "$GENERATED" "$GENERATED.tmp" && mv -f "$GENERATED.tmp" "$GENERATED"
++fi
++
++# Always configure, so that an existing cache (for instance one with tests
++# disabled) is given the options the tests need.
++if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
++  configure_build > "$WORK_DIR/configure.log" 2>&1
++elif command -v ninja > /dev/null 2>&1; then
++  configure_build -G Ninja > "$WORK_DIR/configure.log" 2>&1
++else
++  configure_build > "$WORK_DIR/configure.log" 2>&1
++fi
++
++TARGETS_FILE="$WORK_DIR/targets.txt"
++sed -n 's/^setup_and_add_test(\([A-Za-z0-9_]*\) \([^)]*\)).*/\1 \2/p' test/CMakeLists.txt > "$TARGETS_FILE"
++if [ "$MODE" = "new" ]; then
++  grep -E "$NEW_PATTERN" "$TARGETS_FILE" > "$TARGETS_FILE.sel"
++else
++  grep -vE "$NEW_PATTERN" "$TARGETS_FILE" > "$TARGETS_FILE.sel"
++fi
++
++cmake --build "$BUILD_DIR" --target Edyn -j "$JOBS" > "$WORK_DIR/build_Edyn.log" 2>&1
++LIB_STATUS=$?
++
++EXIT_CODE=0
++while read -r target source; do
++  [ -n "$target" ] || continue
++  if [ "$LIB_STATUS" -eq 0 ]; then
++    cmake --build "$BUILD_DIR" --target "$target" -j "$JOBS" > "$WORK_DIR/build_$target.log" 2>&1
++    STATUS=$?
++  else
++    cp "$WORK_DIR/build_Edyn.log" "$WORK_DIR/build_$target.log"
++    STATUS=1
++  fi
++  if [ "$STATUS" -ne 0 ]; then
++    echo "$target test/$source" >> "$WORK_DIR/build_failed.txt"
++    EXIT_CODE=1
++    continue
++  fi
++  EXE="$BUILD_DIR/bin/test/$target"
++  FILTER="*"
++  [ "$MODE" = "base" ] && FILTER="$BASE_FILTER"
++  RUN_DIR="$WORK_DIR/run_$target"
++  mkdir -p "$RUN_DIR"
++  (cd "$RUN_DIR" && timeout 600 "$EXE" --gtest_filter="$FILTER" \
++    --gtest_output="xml:$RESULTS_DIR/$target.xml" > "$RUN_DIR/output.log" 2>&1)
++  RUN_STATUS=$?
++  # The report is trusted when the process exited cleanly, or when the timeout
++  # stopped it after the report was complete (edyn processes can hang at exit).
++  # Any other status, such as a crash during teardown, reruns each test alone.
++  if { [ "$RUN_STATUS" -eq 0 ] || [ "$RUN_STATUS" -eq 124 ]; } &&
++    python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$RESULTS_DIR/$target.xml" 2> /dev/null; then
++    continue
++  fi
++  rm -f "$RESULTS_DIR/$target.xml"
++  "$EXE" --gtest_list_tests --gtest_filter="$FILTER" > "$WORK_DIR/list_$target.txt" 2>&1
++  LIST_STATUS=$?
++  CASES_RUN=0
++  SUITE=""
++  while IFS= read -r line; do
++    case "$line" in
++      " "*)
++        NAME="${line#  }"
++        NAME="${NAME%% *}"
++        CASE_DIR="$WORK_DIR/run_${target}_${SUITE}${NAME}"
++        mkdir -p "$CASE_DIR"
++        (cd "$CASE_DIR" && timeout 60 "$EXE" --gtest_filter="${SUITE}${NAME}" \
++          --gtest_output="xml:$RESULTS_DIR/cases/${target}__${SUITE}${NAME}.xml" > "$CASE_DIR/output.log" 2>&1)
++        echo "$target ${SUITE}${NAME} $? $CASE_DIR/output.log" >> "$WORK_DIR/runs.txt"
++        CASES_RUN=$((CASES_RUN + 1))
++        ;;
++      [A-Za-z_]*.)
++        SUITE="$line"
++        ;;
++      [A-Za-z_]*.\ *)
++        SUITE="${line%% *}"
++        ;;
++    esac
++  done < "$WORK_DIR/list_$target.txt"
++  # Neither a report nor any test to run on its own: every test of the target
++  # fails, with what the run and the listing printed.
++  if [ "$LIST_STATUS" -ne 0 ] || [ "$CASES_RUN" -eq 0 ]; then
++    cat "$RUN_DIR/output.log" "$WORK_DIR/list_$target.txt" > "$WORK_DIR/run_failed_$target.log" 2> /dev/null
++    echo "$target test/$source" >> "$WORK_DIR/run_failed.txt"
++    EXIT_CODE=1
++  fi
++done < "$TARGETS_FILE.sel"
++
++python3 - "$WORK_DIR" "$RESULTS_DIR" "$OUTPUT_PATH" "$MODE" <<'PY'
++import os, re, sys
++import xml.etree.ElementTree as ET
++
++work_dir, results_dir, output_path, mode = sys.argv[1:5]
++invalid = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f]')
++ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
++
++def clean(text):
++    return invalid.sub('', ansi.sub('', text))
++
++def read(path):
++    with open(path, 'rb') as f:
++        return clean(f.read().decode('utf-8', 'replace'))
++
++suites = {}
++
++def suite_for(target):
++    if target not in suites:
++        suites[target] = ET.Element('testsuite', name=target)
++    return suites[target]
++
++for report in sorted(os.listdir(results_dir)):
++    if report.endswith('.xml'):
++        target = report[:-len('.xml')]
++        for case in ET.parse(os.path.join(results_dir, report)).getroot().iter('testcase'):
++            suite_for(target).append(case)
++
++runs_path = os.path.join(work_dir, 'runs.txt')
++if os.path.exists(runs_path):
++    for line in open(runs_path):
++        target, full_name, rc, log = line.rstrip('\n').split(' ', 3)
++        report = os.path.join(results_dir, 'cases', '%s__%s.xml' % (target, full_name))
++        cases = []
++        if os.path.exists(report):
++            try:
++                cases = list(ET.parse(report).getroot().iter('testcase'))
++            except ET.ParseError:
++                cases = []
++        if cases:
++            for case in cases:
++                # A report followed by a failing exit (other than the timeout of
++                # a hang at exit) still fails the test.
++                if rc not in ('0', '124') and case.find('failure') is None and case.find('error') is None:
++                    failure = ET.SubElement(case, 'failure', message='test process exited with status %s' % rc)
++                    failure.text = read(log)[-4000:]
++                suite_for(target).append(case)
++        else:
++            suite_name, test_name = full_name.split('.', 1)
++            case = ET.SubElement(suite_for(target), 'testcase', name=test_name, classname=suite_name, time='0')
++            failure = ET.SubElement(case, 'failure', message='test process exited with status %s' % rc)
++            failure.text = read(log)[-4000:]
++
++def fail_every_test(target, source, message, text):
++    names = re.findall(r'^\s*TEST(?:_F)?\(\s*(\w+)\s*,\s*(\w+)\s*\)', open(source).read(), re.M)
++    if not names:
++        names = [(target, 'run')]
++    for suite_name, test_name in names:
++        case = ET.SubElement(suite_for(target), 'testcase', name=test_name, classname=suite_name, time='0')
++        failure = ET.SubElement(case, 'failure', message=message)
++        failure.text = text
++
++failed_path = os.path.join(work_dir, 'build_failed.txt')
++if os.path.exists(failed_path):
++    for line in open(failed_path):
++        target, source = line.split()
++        log = read(os.path.join(work_dir, 'build_%s.log' % target))
++        errors = '\n'.join(l for l in log.splitlines() if 'error' in l)[-4000:] or log[-4000:]
++        fail_every_test(target, source, 'build of %s failed' % target, errors)
++
++run_failed_path = os.path.join(work_dir, 'run_failed.txt')
++if os.path.exists(run_failed_path):
++    for line in open(run_failed_path):
++        target, source = line.split()
++        log = os.path.join(work_dir, 'run_failed_%s.log' % target)
++        text = read(log)[-4000:] if os.path.exists(log) else ''
++        fail_every_test(target, source, '%s produced no report and its tests could not be listed' % target, text)
++
++root = ET.Element('testsuites', name=mode)
++total = failures = 0
++for target in sorted(suites):
++    suite = suites[target]
++    cases = list(suite.iter('testcase'))
++    fails = sum(1 for c in cases if c.find('failure') is not None or c.find('error') is not None)
++    suite.set('tests', str(len(cases)))
++    suite.set('failures', str(fails))
++    suite.set('errors', '0')
++    total += len(cases)
++    failures += fails
++    root.append(suite)
++root.set('tests', str(total))
++root.set('failures', str(failures))
++root.set('errors', '0')
++ET.ElementTree(root).write(output_path, encoding='utf-8', xml_declaration=True)
++print('%s mode: %d tests, %d failed' % (mode, total, failures))
++sys.exit(1 if failures or total == 0 else 0)
++PY
++REPORT_STATUS=$?
++
++rm -rf "$WORK_DIR"
++[ "$REPORT_STATUS" -eq 0 ] || EXIT_CODE=1
++exit $EXIT_CODE
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index 8ba57024..9941d43d 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -35,3 +35,4 @@ setup_and_add_test(clear_rigidbody edyn/util/test_clear_rigidbody.cpp)
+ setup_and_add_test(issue128 edyn/issues/issue128.cpp)
+ setup_and_add_test(issue134 edyn/issues/issue134.cpp)
+ setup_and_add_test(entity_graph edyn/core/test_entity_graph.cpp)
++setup_and_add_test(registered_constraints edyn/dynamics/test_registered_constraints_fc1098.cpp)
+diff --git a/test/edyn/dynamics/test_registered_constraints_fc1098.cpp b/test/edyn/dynamics/test_registered_constraints_fc1098.cpp
+new file mode 100644
+index 00000000..1c32b5e3
+--- /dev/null
++++ b/test/edyn/dynamics/test_registered_constraints_fc1098.cpp
+@@ -0,0 +1,312 @@
++#include "../common/common.hpp"
++#include "edyn/replication/register_external.hpp"
++#include "edyn/util/constraint_util.hpp"
++#include <vector>
++
++namespace {
++
++struct user_point_constraint : edyn::point_constraint {};
++struct later_point_constraint : edyn::point_constraint {};
++struct user_hinge_constraint : edyn::hinge_constraint {};
++
++struct body_state {
++    edyn::vector3 pos;
++    edyn::quaternion orn;
++    edyn::vector3 linvel;
++    edyn::vector3 angvel;
++};
++
++void start(entt::registry &registry, edyn::execution_mode mode = edyn::execution_mode::sequential) {
++    auto config = edyn::init_config{};
++    config.execution_mode = mode;
++    edyn::attach(registry, config);
++    edyn::set_paused(registry, true);
++}
++
++entt::entity make_body(entt::registry &registry, edyn::vector3 pos,
++                       edyn::rigidbody_kind kind = edyn::rigidbody_kind::rb_dynamic,
++                       edyn::vector3 linvel = edyn::vector3_zero) {
++    auto def = edyn::rigidbody_def{};
++    def.kind = kind;
++    def.position = pos;
++    def.linvel = linvel;
++    def.angvel = {0.3, -0.2, 0.5};
++    def.shape = edyn::box_shape{0.2, 0.2, 0.2};
++    return edyn::make_rigidbody(registry, def);
++}
++
++entt::entity make_ground(entt::registry &registry) {
++    auto def = edyn::rigidbody_def{};
++    def.kind = edyn::rigidbody_kind::rb_static;
++    def.shape = edyn::plane_shape{{0, 1, 0}, 0};
++    return edyn::make_rigidbody(registry, def);
++}
++
++template<typename C>
++entt::entity link_points(entt::registry &registry, entt::entity a, entt::entity b,
++                         edyn::vector3 pivotA, edyn::vector3 pivotB,
++                         entt::entity entity = entt::null) {
++    if (entity == entt::null) {
++        entity = registry.create();
++    }
++
++    edyn::make_constraint<C>(registry, entity, a, b, [&](C &con) {
++        con.pivot = {pivotA, pivotB};
++    });
++    return entity;
++}
++
++std::vector<body_state> step(entt::registry &registry, const std::vector<entt::entity> &bodies, int steps) {
++    for (int i = 0; i < steps; ++i) {
++        edyn::step_simulation(registry);
++    }
++
++    auto states = std::vector<body_state>{};
++
++    for (auto body : bodies) {
++        states.push_back({registry.get<edyn::position>(body), registry.get<edyn::orientation>(body),
++                          registry.get<edyn::linvel>(body), registry.get<edyn::angvel>(body)});
++    }
++
++    return states;
++}
++
++void assert_same_motion(const std::vector<body_state> &expected, const std::vector<body_state> &actual) {
++    ASSERT_EQ(expected.size(), actual.size());
++
++    for (size_t i = 0; i < expected.size(); ++i) {
++        ASSERT_VECTOR3_EQ(expected[i].pos, actual[i].pos);
++        ASSERT_SCALAR_EQ(expected[i].orn.x, actual[i].orn.x);
++        ASSERT_SCALAR_EQ(expected[i].orn.y, actual[i].orn.y);
++        ASSERT_SCALAR_EQ(expected[i].orn.z, actual[i].orn.z);
++        ASSERT_SCALAR_EQ(expected[i].orn.w, actual[i].orn.w);
++        ASSERT_VECTOR3_EQ(expected[i].linvel, actual[i].linvel);
++        ASSERT_VECTOR3_EQ(expected[i].angvel, actual[i].angvel);
++    }
++}
++
++template<typename First, typename Second>
++std::vector<body_state> run_chain(edyn::execution_mode mode, void (*register_types)(entt::registry &),
++                                  bool second_link_first = false) {
++    entt::registry registry;
++    start(registry, mode);
++    register_types(registry);
++
++    auto anchor = make_body(registry, {0, 3, 0}, edyn::rigidbody_kind::rb_static);
++    auto b1 = make_body(registry, {0.6, 3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 0, 1.5});
++    auto b2 = make_body(registry, {1.2, 3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 1, 0});
++
++    if (second_link_first) {
++        link_points<Second>(registry, b1, b2, {0.3, 0, 0}, {-0.3, 0, 0});
++        link_points<First>(registry, anchor, b1, {0, 0, 0}, {-0.6, 0, 0});
++    } else {
++        link_points<First>(registry, anchor, b1, {0, 0, 0}, {-0.6, 0, 0});
++        link_points<Second>(registry, b1, b2, {0.3, 0, 0}, {-0.3, 0, 0});
++    }
++
++    auto states = step(registry, {b1, b2}, 90);
++    edyn::detach(registry);
++    return states;
++}
++
++void register_nothing(entt::registry &) {}
++
++void register_user_point(entt::registry &registry) {
++    edyn::register_external_constraints<user_point_constraint>(registry);
++}
++
++void register_both_points(entt::registry &registry) {
++    edyn::register_external_constraints<user_point_constraint, later_point_constraint>(registry);
++}
++
++void register_both_points_reversed(entt::registry &registry) {
++    edyn::register_external_constraints<later_point_constraint, user_point_constraint>(registry);
++}
++
++}
++
++TEST(test_registered_constraints, registered_point_moves_like_builtin_point) {
++    auto expected = run_chain<edyn::point_constraint, edyn::point_constraint>(edyn::execution_mode::sequential, register_nothing);
++    auto actual = run_chain<user_point_constraint, user_point_constraint>(edyn::execution_mode::sequential, register_user_point);
++    assert_same_motion(expected, actual);
++}
++
++TEST(test_registered_constraints, unregistered_type_is_not_solved_after_registration_is_replaced) {
++    entt::registry registry;
++    start(registry);
++    edyn::register_external_constraints<user_point_constraint>(registry);
++    edyn::register_external_constraints<user_hinge_constraint>(registry);
++    auto anchor = make_body(registry, {0, 3, 0}, edyn::rigidbody_kind::rb_static);
++    auto body = make_body(registry, {0.6, 3, 0});
++    link_points<user_point_constraint>(registry, anchor, body, {0, 0, 0}, {-0.6, 0, 0});
++    auto states = step(registry, {body}, 60);
++    edyn::detach(registry);
++
++    entt::registry free_registry;
++    start(free_registry);
++    make_body(free_registry, {0, 3, 0}, edyn::rigidbody_kind::rb_static);
++    auto free_body = make_body(free_registry, {0.6, 3, 0});
++    auto free_states = step(free_registry, {free_body}, 60);
++    edyn::detach(free_registry);
++
++    assert_same_motion(free_states, states);
++}
++
++TEST(test_registered_constraints, registered_constraints_are_solved_after_builtin_ones) {
++    auto expected = run_chain<edyn::point_constraint, edyn::point_constraint>(edyn::execution_mode::sequential, register_nothing, true);
++    auto actual = run_chain<user_point_constraint, edyn::point_constraint>(edyn::execution_mode::sequential, register_user_point);
++    assert_same_motion(expected, actual);
++}
++
++TEST(test_registered_constraints, registered_constraints_are_solved_in_registration_order) {
++    auto expected = run_chain<edyn::point_constraint, edyn::point_constraint>(edyn::execution_mode::sequential, register_nothing);
++    auto actual = run_chain<user_point_constraint, later_point_constraint>(edyn::execution_mode::sequential, register_both_points);
++    assert_same_motion(expected, actual);
++
++    auto expected_reversed = run_chain<edyn::point_constraint, edyn::point_constraint>(edyn::execution_mode::sequential, register_nothing, true);
++    auto actual_reversed = run_chain<user_point_constraint, later_point_constraint>(edyn::execution_mode::sequential, register_both_points_reversed);
++    assert_same_motion(expected_reversed, actual_reversed);
++}
++
++TEST(test_registered_constraints, registered_constraint_shares_entity_with_builtin_one) {
++    auto run = [](bool registered) {
++        entt::registry registry;
++        start(registry);
++        register_user_point(registry);
++        auto anchor = make_body(registry, {0, 3, 0}, edyn::rigidbody_kind::rb_static);
++        auto body = make_body(registry, {0.6, 3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 0, 2});
++        auto entity = registry.create();
++        edyn::make_constraint<edyn::hinge_constraint>(registry, entity, anchor, body, [](edyn::hinge_constraint &con) {
++            con.pivot = {edyn::vector3{0, 0, 0}, edyn::vector3{-0.6, 0, 0}};
++            con.set_axes({0, 0, 1}, {0, 0, 1});
++        });
++
++        if (registered) {
++            link_points<user_point_constraint>(registry, anchor, body, {0, 0.1, 0}, {-0.6, 0.1, 0}, entity);
++        } else {
++            link_points<edyn::point_constraint>(registry, anchor, body, {0, 0.1, 0}, {-0.6, 0.1, 0}, entity);
++        }
++
++        auto states = step(registry, {body}, 90);
++        edyn::detach(registry);
++        return states;
++    };
++
++    assert_same_motion(run(false), run(true));
++}
++
++TEST(test_registered_constraints, registered_constraint_with_position_correction) {
++    auto run = [](bool registered) {
++        entt::registry registry;
++        start(registry);
++        edyn::register_external_constraints<user_hinge_constraint>(registry);
++        auto anchor = make_body(registry, {0, 3, 0}, edyn::rigidbody_kind::rb_static);
++        auto body = make_body(registry, {0.6, 3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 0, 3});
++        auto setup = [](auto &con) {
++            con.pivot = {edyn::vector3{0, 0, 0}, edyn::vector3{-0.6, 0, 0}};
++            con.set_axes({0, 1, 0}, {0, 1, 0});
++            con.angle_min = -0.4;
++            con.angle_max = 0.4;
++        };
++
++        if (registered) {
++            edyn::make_constraint<user_hinge_constraint>(registry, anchor, body, setup);
++        } else {
++            edyn::make_constraint<edyn::hinge_constraint>(registry, anchor, body, setup);
++        }
++
++        auto states = step(registry, {body}, 90);
++        edyn::detach(registry);
++        return states;
++    };
++
++    assert_same_motion(run(false), run(true));
++}
++
++TEST(test_registered_constraints, registered_constraints_are_solved_before_contacts) {
++    auto run = [](bool registered) {
++        entt::registry registry;
++        start(registry);
++        register_user_point(registry);
++        make_ground(registry);
++        auto box = make_body(registry, {0, 0.25, 0});
++        auto other = make_body(registry, {0.5, 0.3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 0, 1});
++
++        if (registered) {
++            link_points<user_point_constraint>(registry, box, other, {0.25, 0, 0}, {-0.25, 0, 0});
++        } else {
++            link_points<edyn::point_constraint>(registry, box, other, {0.25, 0, 0}, {-0.25, 0, 0});
++        }
++
++        auto states = step(registry, {box, other}, 120);
++        edyn::detach(registry);
++        return states;
++    };
++
++    assert_same_motion(run(false), run(true));
++}
++
++TEST(test_registered_constraints, registered_constraints_in_multithreaded_mode) {
++    auto run = [](bool registered) {
++        entt::registry registry;
++        start(registry, edyn::execution_mode::sequential_multithreaded);
++        register_user_point(registry);
++        auto bodies = std::vector<entt::entity>{};
++
++        for (int i = 0; i < 6; ++i) {
++            auto x = edyn::scalar(i) * 3;
++            auto anchor = make_body(registry, {x, 3, 0}, edyn::rigidbody_kind::rb_static);
++            auto body = make_body(registry, {x + edyn::scalar(0.6), 3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 0, edyn::scalar(i)});
++
++            if (registered) {
++                link_points<user_point_constraint>(registry, anchor, body, {0, 0, 0}, {-0.6, 0, 0});
++            } else {
++                link_points<edyn::point_constraint>(registry, anchor, body, {0, 0, 0}, {-0.6, 0, 0});
++            }
++
++            bodies.push_back(body);
++        }
++
++        auto states = step(registry, bodies, 60);
++        edyn::detach(registry);
++        return states;
++    };
++
++    assert_same_motion(run(false), run(true));
++}
++
++TEST(test_registered_constraints, registered_constraint_joins_the_island_of_its_bodies) {
++    entt::registry registry;
++    start(registry);
++    register_user_point(registry);
++    make_ground(registry);
++    auto a = make_body(registry, {0, 0.25, 0});
++    auto b = make_body(registry, {3, 0.25, 0});
++    link_points<user_point_constraint>(registry, a, b, {1.5, 0, 0}, {-1.5, 0, 0});
++    step(registry, {a, b}, 2);
++
++    ASSERT_EQ(registry.get<edyn::island_resident>(a).island_entity,
++              registry.get<edyn::island_resident>(b).island_entity);
++    edyn::detach(registry);
++}
++
++TEST(test_registered_constraints, cleared_registered_constraint_stops_constraining) {
++    auto run = [](bool registered) {
++        entt::registry registry;
++        start(registry);
++        register_user_point(registry);
++        auto anchor = make_body(registry, {0, 3, 0}, edyn::rigidbody_kind::rb_static);
++        auto body = make_body(registry, {0.6, 3, 0}, edyn::rigidbody_kind::rb_dynamic, {0, 0, 2});
++        auto entity = registered ?
++            link_points<user_point_constraint>(registry, anchor, body, {0, 0, 0}, {-0.6, 0, 0}) :
++            link_points<edyn::point_constraint>(registry, anchor, body, {0, 0, 0}, {-0.6, 0, 0});
++        step(registry, {body}, 30);
++        edyn::clear_constraint(registry, entity);
++        EXPECT_FALSE(registry.any_of<user_point_constraint>(entity));
++        auto states = step(registry, {body}, 30);
++        edyn::detach(registry);
++        return states;
++    };
++
++    assert_same_motion(run(false), run(true));
++}

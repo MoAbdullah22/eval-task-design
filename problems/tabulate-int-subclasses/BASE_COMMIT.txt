@@ -1,0 +1,1 @@
+https://github.com/astanin/python-tabulate 682293839dec75fc27def8b5241f649208476a38

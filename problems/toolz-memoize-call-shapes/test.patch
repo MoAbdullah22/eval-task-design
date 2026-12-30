@@ -1,0 +1,169 @@
+diff --git a/toolz/tests/test_memoize_call_shapes.py b/toolz/tests/test_memoize_call_shapes.py
+new file mode 100644
+index 0000000..cb08ca2
+--- /dev/null
++++ b/toolz/tests/test_memoize_call_shapes.py
+@@ -0,0 +1,163 @@
++"""Call shapes accepted by a memoized function.
++
++Tests named ``test_regression_`` pass before the change and must keep passing:
++they pin the cache-key shapes the rest of the library documents.
++"""
++
++import pytest
++
++from toolz import memoize
++
++
++def test_unary_keyword_call_returns_the_result():
++    @memoize
++    def double(x):
++        return x * 2
++
++    assert double(x=3) == 6
++
++
++def test_unary_keyword_call_is_cached():
++    calls = []
++
++    @memoize
++    def double(x):
++        calls.append(x)
++        return x * 2
++
++    assert double(x=3) == 6
++    assert double(x=3) == 6
++    assert calls == [3]
++
++
++def test_unary_extra_positional_argument_raises():
++    @memoize
++    def double(x):
++        return x * 2
++
++    with pytest.raises(TypeError):
++        double(2, 999)
++
++
++def test_unary_positional_and_keyword_together_raises():
++    @memoize
++    def double(x):
++        return x * 2
++
++    with pytest.raises(TypeError):
++        double(2, x=2)
++
++
++def test_unary_no_argument_raises():
++    @memoize
++    def double(x):
++        return x * 2
++
++    with pytest.raises(TypeError):
++        double()
++
++
++def test_binary_unexpected_keyword_raises():
++    @memoize
++    def add(x, y):
++        return x + y
++
++    assert add(1, 2) == 3
++    with pytest.raises(TypeError):
++        add(1, 2, z=3)
++
++
++def test_rejected_call_leaves_the_cache_alone():
++    calls = []
++
++    @memoize
++    def double(x):
++        calls.append(x)
++        return x * 2
++
++    assert double(2) == 4
++    with pytest.raises(TypeError):
++        double(2, 999)
++    assert double(2) == 4
++    assert calls == [2]
++
++
++def test_rejected_call_is_not_a_cache_hit_for_a_valid_one():
++    @memoize
++    def double(x):
++        return x * 2
++
++    with pytest.raises(TypeError):
++        double(2, 999)
++    assert double(2) == 4
++
++
++def test_regression_binary_keyword_call_returns_the_result():
++    @memoize
++    def add(x, y):
++        return x + y
++
++    assert add(x=1, y=2) == 3
++
++
++def test_regression_preseeded_cache_keyed_by_arguments_is_used():
++    @memoize(cache={(1, 2): 99})
++    def add(x, y):
++        return x + y
++
++    assert add(1, 2) == 99
++
++
++def test_regression_unary_positional_key_is_the_argument():
++    seen = {}
++
++    def double(x):
++        seen[x] = True
++        return x * 2
++
++    memo = memoize(double, cache={2: 99})
++    assert memo(2) == 99
++    assert seen == {}
++
++
++def test_regression_multi_argument_positional_key_is_the_argument_tuple():
++    seen = {}
++
++    def add(x, y):
++        seen[(x, y)] = True
++        return x + y
++
++    memo = memoize(add, cache={(1, 2): 42})
++    assert memo(1, 2) == 42
++    assert seen == {}
++
++
++def test_regression_default_argument_accepts_both_shapes():
++    @memoize
++    def power(base, exponent=2):
++        return base**exponent
++
++    assert power(3) == 9
++    assert power(3, exponent=3) == 27
++
++
++def test_regression_variadic_function_is_unaffected():
++    @memoize
++    def total(*values):
++        return sum(values)
++
++    assert total(1, 2, 3) == 6
++    assert total(1, 2, 3) == 6
++
++
++def test_regression_explicit_key_still_decides_the_cache_entry():
++    calls = []
++
++    @memoize(key=lambda args, kwargs: args)
++    def add(x, y, verbose=False):
++        calls.append((x, y))
++        return x + y
++
++    assert add(1, 2, verbose=True) == 3
++    assert add(1, 2) == 3
++    assert calls == [(1, 2)]
